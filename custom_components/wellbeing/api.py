@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from time import monotonic
 
 import voluptuous as vol
 from aiohttp import ClientResponseError
@@ -22,9 +23,13 @@ from .models import (
     Model,
     OperativeMode,
     WorkMode,
+    _OptimisticState,
 )
 
 _LOGGER: logging.Logger = logging.getLogger(__package__)
+
+WORK_MODE_WAIT_DELAYS: tuple[int, ...] = (4, 5, 6, 7)
+STALE_WORK_MODE_TTL = 45.0
 
 
 def _is_writable(capabilities: dict, name: str) -> bool:
@@ -56,6 +61,8 @@ class WellbeingApiClient:
         self._load_lock = asyncio.Lock()
         self._livestream_revision = 0
         self._livestream_updates: dict[str, dict[str, tuple[int, object]]] = {}
+        self._optimistic_states: dict[str, _OptimisticState] = {}
+        self._stale_work_modes: dict[str, tuple[WorkMode, float]] = {}
         self._selected_maps: dict[str, str] = {}
         self._interactive_maps: dict[str, list] = {}
         self._coordinator = None
@@ -92,6 +99,7 @@ class WellbeingApiClient:
             value,
         )
         self._set_appliance_state(appliance, property_name, value)
+        self._clear_stale_work_mode_if_changed(appliance_id)
 
         _LOGGER.debug(
             f"Live stream update for {appliance_id}: {property_name} = {value}"
@@ -128,16 +136,20 @@ class WellbeingApiClient:
             if revision > poll_revision:
                 self._set_appliance_state(appliance, property_name, value)
 
+    async def _async_poll_appliance(self, appliance: ApiAppliance) -> None:
+        poll_revision = self._livestream_revision
+        await appliance.async_update()
+        # The poll supersedes earlier stream values. Preserve only events
+        # received while this appliance request was in flight.
+        self._reapply_concurrent_livestream_updates(appliance, poll_revision)
+        self._clear_stale_work_mode_if_changed(appliance.id)
+
     async def async_get_appliances(self) -> Appliances:
         """Get data from the API."""
 
         await self._ensure_loaded()
         for appliance in self._api_appliances.values():
-            poll_revision = self._livestream_revision
-            await appliance.async_update()
-            # The poll supersedes earlier stream values. Preserve only events
-            # received while this appliance request was in flight.
-            self._reapply_concurrent_livestream_updates(appliance, poll_revision)
+            await self._async_poll_appliance(appliance)
 
         found_appliances = {}
         for appliance in (appliance for appliance in self._api_appliances.values()):
@@ -160,7 +172,14 @@ class WellbeingApiClient:
 
             if appliance_id not in self._appliances:
                 try:
-                    app = Appliance(appliance_name, appliance_id, model_name)
+                    app = Appliance(
+                        appliance_name,
+                        appliance_id,
+                        model_name,
+                        optimistic_state=self._optimistic_states.setdefault(
+                            appliance_id, _OptimisticState()
+                        ),
+                    )
                 except ValueError:
                     _LOGGER.warning(
                         "Skipping unsupported %s appliance %s with model %s",
@@ -601,6 +620,112 @@ class WellbeingApiClient:
             f"Command '{command}' is not recognized for appliance with id {pnc_id}"
         )
 
+    def has_stale_work_mode(self, pnc_id: str, mode: WorkMode) -> bool:
+        """Return whether the cached reported work mode is known to be stale."""
+        entry = self._stale_work_modes.get(pnc_id)
+        if entry is None:
+            return False
+        stale_mode, expires = entry
+        if monotonic() > expires:
+            self._stale_work_modes.pop(pnc_id, None)
+            return False
+        return stale_mode == mode
+
+    def clear_stale_work_mode(self, pnc_id: str) -> None:
+        """Clear any stale work-mode guard for an appliance."""
+        self._stale_work_modes.pop(pnc_id, None)
+
+    def _clear_stale_work_mode_if_changed(self, pnc_id: str) -> None:
+        entry = self._stale_work_modes.get(pnc_id)
+        if entry is None:
+            return
+        stale_mode, expires = entry
+        if monotonic() > expires or not self.is_work_mode_confirmed(pnc_id, stale_mode):
+            self._stale_work_modes.pop(pnc_id, None)
+
+    def get_reported_property(self, pnc_id: str, attr: str) -> tuple[bool, object]:
+        """Return (found, value) for a reported property on the API appliance."""
+        appliance = self._api_appliances.get(pnc_id)
+        if appliance is None:
+            return False, None
+        reported = _api_reported(appliance)
+        if attr not in reported:
+            return False, None
+        return True, reported[attr]
+
+    def is_work_mode_confirmed(self, pnc_id: str, mode: WorkMode) -> bool:
+        """Return whether the appliance's reported state confirms the work mode."""
+        appliance = self._api_appliances.get(pnc_id)
+        if appliance is None:
+            return False
+        reported = _api_reported(appliance)
+        workmode = reported.get("Workmode")
+        if not (
+            isinstance(workmode, str) and workmode.casefold() == mode.value.casefold()
+        ):
+            return False
+        if mode != WorkMode.OFF:
+            appliance_state = reported.get("applianceState")
+            if isinstance(appliance_state, str) and appliance_state.casefold() == "off":
+                return False
+        return True
+
+    async def wait_for_work_mode_with_remaining(
+        self,
+        pnc_id: str,
+        mode: WorkMode,
+        delays: tuple[int, ...] = WORK_MODE_WAIT_DELAYS,
+        *,
+        skip_initial_check: bool = False,
+    ) -> tuple[bool, tuple[int, ...]]:
+        """Wait for reported mode confirmation and return (confirmed, remaining delays)."""
+        appliance = self._api_appliances.get(pnc_id)
+        if appliance is None:
+            return False, ()
+
+        if (
+            not skip_initial_check
+            and not self.has_stale_work_mode(pnc_id, mode)
+            and self.is_work_mode_confirmed(pnc_id, mode)
+        ):
+            return True, delays
+
+        for idx, delay in enumerate(delays):
+            await asyncio.sleep(delay)
+            # The live stream may have confirmed the mode while we waited.
+            if not self.has_stale_work_mode(
+                pnc_id, mode
+            ) and self.is_work_mode_confirmed(pnc_id, mode):
+                return True, delays[idx + 1 :]
+            await self._async_poll_appliance(appliance)
+            if self.is_work_mode_confirmed(pnc_id, mode):
+                return True, delays[idx + 1 :]
+
+        _LOGGER.warning(
+            "Appliance %s did not confirm Workmode %s after %s seconds",
+            pnc_id,
+            mode.value,
+            sum(delays),
+        )
+        return False, ()
+
+    async def wait_for_work_mode(
+        self,
+        pnc_id: str,
+        mode: WorkMode,
+        delays: tuple[int, ...] = WORK_MODE_WAIT_DELAYS,
+        *,
+        skip_initial_check: bool = False,
+    ) -> bool:
+        """Wait for the appliance's reported mode after a mode change."""
+        confirmed, _ = await self.wait_for_work_mode_with_remaining(
+            pnc_id,
+            mode,
+            delays,
+            skip_initial_check=skip_initial_check,
+        )
+        return confirmed
+
     async def set_fan_speed(self, pnc_id: str, level: int):
         data = {"Fanspeed": level}
         appliance = self._api_appliances.get(pnc_id, None)
@@ -624,8 +749,21 @@ class WellbeingApiClient:
         workmode_values = (capabilities.get("Workmode") or {}).get("values") or {}
         accepted = {str(value).casefold(): str(value) for value in workmode_values}
 
+        leaving_manual = mode not in (
+            WorkMode.MANUAL,
+            WorkMode.HEAT,
+        ) and self.is_work_mode_confirmed(pnc_id, WorkMode.MANUAL)
+
+        def _mark_stale_if_leaving_manual() -> None:
+            if leaving_manual:
+                self._stale_work_modes[pnc_id] = (
+                    WorkMode.MANUAL,
+                    monotonic() + STALE_WORK_MODE_TTL,
+                )
+
         if mode == WorkMode.OFF and uses_execute_command and "poweroff" not in accepted:
             result = await appliance.send_command({"executeCommand": "off"})
+            _mark_stale_if_leaving_manual()
             _LOGGER.debug(f"Power off: {result}")
             return
 
@@ -647,8 +785,10 @@ class WellbeingApiClient:
             if str(reported.get("Workmode", "")).casefold() != "auto":
                 value = accepted.get("auto", WorkMode.AUTO.value)
                 result = await appliance.send_command({"Workmode": value})
+                _mark_stale_if_leaving_manual()
                 _LOGGER.debug(f"Set work mode: {result}")
             result = await appliance.send_command({"QuietFan": "on"})
+            _mark_stale_if_leaving_manual()
             _LOGGER.debug(f"Set quiet fan on: {result}")
             return
 
@@ -669,6 +809,7 @@ class WellbeingApiClient:
 
         value = accepted.get(mode.value.casefold(), mode.value)
         result = await appliance.send_command({"Workmode": value})
+        _mark_stale_if_leaving_manual()
         _LOGGER.debug(f"Set work mode: {result}")
 
     async def set_feature_state(self, pnc_id: str, feature: str, state: bool):
